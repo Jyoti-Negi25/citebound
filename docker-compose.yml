@@ -1,0 +1,71 @@
+# A full local stack: Postgres with pgvector, the API, and a separate worker.
+#
+#   docker compose up --build
+#   curl -F file=@handbook.md localhost:8000/documents
+#   curl -G localhost:8000/search --data-urlencode "q=refund window"
+
+services:
+  db:
+    image: pgvector/pgvector:pg16
+    environment:
+      POSTGRES_USER: citebound
+      POSTGRES_PASSWORD: citebound
+      POSTGRES_DB: citebound
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U citebound"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  migrate:
+    build: .
+    command: ["alembic", "upgrade", "head"]
+    environment:
+      CITEBOUND_DATABASE_URL: postgresql+asyncpg://citebound:citebound@db:5432/citebound
+    depends_on:
+      db:
+        condition: service_healthy
+
+  api:
+    build: .
+    # The worker runs as its own service below, so the API process should not
+    # also be running one: a slow 400-page PDF would compete with request
+    # handling for the same event loop.
+    command:
+      - uvicorn
+      - citebound.api.app:app
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8000"
+    environment:
+      CITEBOUND_DATABASE_URL: postgresql+asyncpg://citebound:citebound@db:5432/citebound
+      CITEBOUND_API_KEYS: ${CITEBOUND_API_KEYS:-}
+      CITEBOUND_EMBEDDING_BACKEND: ${CITEBOUND_EMBEDDING_BACKEND:-hashing}
+      CITEBOUND_ANSWER_BACKEND: ${CITEBOUND_ANSWER_BACKEND:-extractive}
+      CITEBOUND_OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+    ports:
+      - "8000:8000"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+
+  worker:
+    build: .
+    command: ["citebound", "worker"]
+    environment:
+      CITEBOUND_DATABASE_URL: postgresql+asyncpg://citebound:citebound@db:5432/citebound
+      CITEBOUND_EMBEDDING_BACKEND: ${CITEBOUND_EMBEDDING_BACKEND:-hashing}
+      CITEBOUND_OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+    # Scale with `docker compose up --scale worker=4`. Dequeue is safe because
+    # the claim uses SELECT ... FOR UPDATE SKIP LOCKED on Postgres.
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+
+volumes:
+  pgdata:

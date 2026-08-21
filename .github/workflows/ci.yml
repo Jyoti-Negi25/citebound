@@ -1,0 +1,85 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12"]
+
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v3
+        with:
+          enable-cache: true
+      - run: uv python install ${{ matrix.python-version }}
+      - run: uv pip install --system -e ".[dev]"
+
+      - name: Lint
+        run: |
+          ruff check .
+          ruff format --check .
+
+      - name: Type check
+        run: mypy
+
+      - name: Test
+        run: pytest -q --cov --cov-report=term-missing --cov-fail-under=90
+
+  postgres:
+    # The SQLite suite exercises the generic code paths but says nothing about
+    # the two places the Postgres backend actually differs: the pgvector
+    # distance operator and ts_rank_cd. Those are what runs in production.
+    runs-on: ubuntu-latest
+    services:
+      db:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_USER: citebound
+          POSTGRES_PASSWORD: citebound
+          POSTGRES_DB: citebound
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U citebound"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v3
+      - run: uv python install 3.12
+      - run: uv pip install --system -e ".[dev,postgres]"
+      - name: Integration tests
+        env:
+          CITEBOUND_TEST_DATABASE_URL: postgresql+asyncpg://citebound:citebound@localhost:5432/citebound
+        run: pytest -q tests/test_postgres.py
+
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the image
+        run: docker build -t citebound:ci .
+      - name: The container must actually start and serve
+        run: |
+          docker run -d --name citebound-ci -p 8000:8000 citebound:ci
+          for i in $(seq 1 30); do
+            if curl -fsS localhost:8000/healthz >/dev/null 2>&1; then
+              echo "up after ${i}s"
+              curl -fsS localhost:8000/readyz | head -c 400; echo
+              docker rm -f citebound-ci
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "never became healthy"
+          docker logs citebound-ci
+          exit 1
